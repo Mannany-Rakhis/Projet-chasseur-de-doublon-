@@ -1,0 +1,7 @@
+# Python
+__pycache__/
+*.pyc
+
+# Dossiers créés pendant les essais et la démo
+_doublons/
+demo/
