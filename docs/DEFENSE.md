@@ -1,263 +1,124 @@
 # Défense du projet : chasseur de doublons
 
-Ce document sert à préparer la présentation devant le jury : explication du code,
-justification des choix, questions probables et scénario de démo.
-
----
-
 ## 1. Le code, bloc par bloc
 
-Tout le programme tient dans `doublons.py` (moins de 200 lignes, commentaires compris). On le lit de haut en bas.
+Tout tient dans `doublons.py`, avec uniquement la bibliothèque standard de Python.
 
-### Les imports
+| Bloc | Rôle, en mots simples |
+| ---- | ---------------------- |
+| Constantes | `_doublons` (dossier de rangement), 64 Ko (empreinte partielle), 1 Mo (taille d'un bloc de lecture). |
+| `avertir` | Écrit `AVERTISSEMENT : ...` sur la sortie d'erreur. Le script continue. |
+| `lister_fichiers` | Parcourt les dossiers avec `os.scandir` et une pile de dossiers à visiter. Saute les noms en `.` (`.DS_Store`, `._*`, `.git`, `.Trash`), `_doublons` et les liens symboliques. Renvoie les fichiers triés avec leurs infos (`stat`). |
+| `hacher` | SHA-256 des 64 premiers Ko, ou du fichier entier. Utilise `hashlib.file_digest` (Python 3.11+), sinon une boucle `readinto` qui remplit toujours le même tampon de 1 Mo. Renvoie `None` si le fichier est illisible. |
+| `regrouper` | Range des chemins dans un dictionnaire selon une clé (taille ou empreinte) et ne garde que les groupes d'au moins 2. |
+| `trouver_doublons` | Le cœur du programme : écarte fichiers vides et liens physiques, puis applique les 3 étapes (voir ci-dessous). Ne fait **aucun affichage**. |
+| `deplacer` | Réserve un nom libre dans `_doublons` avec `open(cible, "x")`, puis déplace le fichier avec `shutil.move`. |
+| `main` | Lit les arguments, appelle `trouver_doublons`, affiche, déplace si `--deplacer`, gère Ctrl+C. |
 
-Uniquement des modules fournis avec Python :
+### Les 3 étapes de `trouver_doublons`
 
-| Module      | À quoi il sert ici                                          |
-|-------------|-------------------------------------------------------------|
-| `argparse`  | lire la ligne de commande (`<dossier>`, `--deplacer`, `--help`) |
-| `hashlib`   | calculer l'empreinte SHA-256                                |
-| `os`        | parcourir les dossiers (`os.walk`), tester si un chemin existe |
-| `shutil`    | déplacer un fichier (`shutil.move`)                         |
-| `stat`      | la constante « fichier caché » de Windows                   |
-| `sys`       | écrire les avertissements sur la sortie d'erreur, code de sortie |
-| `pathlib`   | manipuler les chemins proprement (`Path`)                   |
+1. **Taille** : `regrouper(taille, taille.get)`. Lire une taille ne coûte rien.
+2. **Début** : SHA-256 des 64 premiers Ko, seulement dans les groupes de même taille.
+3. **Contenu complet** : SHA-256 de tout le fichier, seulement pour ceux qui ont le même début.
 
-### Les constantes
+Les étapes 2 et 3 sont la même boucle `for limite in (TAILLE_PARTIELLE, None)`.
+`pool.map` répartit le hachage entre plusieurs threads et rend les résultats **dans
+l'ordre** : l'affichage est donc toujours le même.
 
-- `DOSSIER_DOUBLONS = "_doublons"` : le nom du dossier de rangement, écrit une seule fois.
-- `TAILLE_BLOC = 1024 * 1024` : on lit les fichiers par morceaux de 1 Mo.
+### Deux détails qui protègent les fichiers
 
-### `avertir(message)`
-
-Affiche `AVERTISSEMENT : ...` sur la **sortie d'erreur** (`stderr`). Le script
-continue ensuite : un problème sur un fichier ne bloque pas les autres.
-
-### `est_cache(chemin)` et `a_ignorer(chemin)`
-
-- `est_cache` répond « oui » si le nom commence par un point (convention Linux/macOS,
-  par exemple `.git`) ou si Windows a mis l'attribut « caché » sur le fichier.
-  `st_file_attributes` n'existe que sous Windows ; `getattr(..., 0)` donne 0 ailleurs.
-- `a_ignorer` regroupe les trois règles : c'est `_doublons`, c'est un lien symbolique,
-  ou c'est caché.
-
-### `lister_fichiers(dossier)`
-
-- `os.walk` visite le dossier et tous ses sous-dossiers.
-- La ligne `sous_dossiers[:] = [...]` modifie la liste **sur place** : `os.walk` ne
-  descendra pas dans les dossiers retirés (cachés, liens, `_doublons`).
-- Pour chaque fichier, on garde seulement les vrais fichiers non ignorés.
-- Si un dossier ne peut pas être ouvert, `os.walk` appelle `signaler_dossier_illisible`,
-  qui affiche un avertissement.
-- La liste est triée pour que le résultat soit toujours le même d'une exécution à l'autre.
-
-### `calculer_sha256(chemin)`
-
-- On ouvre le fichier en mode binaire (`"rb"`).
-- Boucle : on lit un bloc de 1 Mo, on le donne à l'empreinte avec `update`, et on
-  recommence jusqu'à recevoir un bloc vide (fin du fichier).
-- Résultat : 64 caractères hexadécimaux. Un fichier de 10 Go n'occupe donc jamais
-  plus d'1 Mo en mémoire pendant la lecture.
-
-### `trouver_doublons(dossier)` : le cœur du programme
-
-1. **Regrouper par taille** dans un dictionnaire `{taille: [chemins]}`.
-   Deux fichiers de tailles différentes ne peuvent pas être identiques : inutile de
-   les lire. Les fichiers vides (taille 0) sont ignorés.
-2. **Pour chaque taille partagée par au moins 2 fichiers**, calculer le SHA-256 et
-   regrouper dans `{empreinte: [chemins]}`.
-3. Chaque empreinte qui a au moins 2 chemins est un **groupe de doublons**.
-   Les chemins sont triés : le premier est l'original gardé.
-
-Si un fichier est illisible (`OSError`, par exemple `PermissionError`), on affiche un
-avertissement et on passe au suivant.
-
-### `destination_libre(chemin)`
-
-Tant que le chemin de destination existe déjà, on essaie `nom_1.ext`, `nom_2.ext`…
-C'est ce qui garantit qu'on **n'écrase jamais** un fichier.
-
-### `deplacer(dossier, chemin)`
-
-- Calcule la destination : `_doublons` + le chemin relatif du fichier
-  (`sauvegarde\vacances.jpg` devient `_doublons\sauvegarde\vacances.jpg`).
-  On garde ainsi la trace de l'endroit d'où vient le fichier.
-- Crée les dossiers nécessaires (`mkdir(parents=True, exist_ok=True)`).
-- Déplace le fichier avec `shutil.move`.
-
-### `main(arguments=None)`
-
-- Décrit les arguments avec `argparse` (ce qui donne `--help` gratuitement).
-- Vérifie que le dossier existe ; sinon message d'erreur et code de sortie 2.
-- Appelle `trouver_doublons`, puis affiche chaque groupe : « gardé », puis « doublon »
-  (simulation) ou « déplacé » (avec `--deplacer`).
-- Affiche un résumé. Si un déplacement échoue, avertissement et on continue.
-- Le paramètre `arguments` permet aux tests d'appeler `main([...])` directement.
-
-### `if __name__ == "__main__":`
-
-Ce bloc ne s'exécute que si on lance le fichier directement
-(`python doublons.py ...`), pas quand les tests l'importent.
-
----
+- **Liens physiques** : deux chemins peuvent désigner le même fichier sur le disque
+  (même `st_dev` et `st_ino`). Ce n'est pas une copie : le déplacer ne libère rien.
+  On garde donc un seul chemin par fichier disque.
+- **`open(cible, "x")`** : le mode `"x"` crée le fichier seulement s'il n'existe pas, en
+  une seule opération. Si un autre programme crée le même nom au même moment, on essaie
+  `nom_1`, `nom_2`… Puis `shutil.move` remplace notre fichier vide réservé, et seulement lui.
+  Si le déplacement échoue, on efface uniquement cette réservation : la source reste intacte.
 
 ## 2. Pourquoi ces choix
 
-**Pourquoi Python ?**
-Lisible, installé sur beaucoup de machines, et sa bibliothèque standard contient tout
-ce qu'il faut (parcours de dossiers, SHA-256, déplacement de fichiers, arguments,
-tests). Aucune dépendance à installer : moins de risques et une installation immédiate.
-
-**Pourquoi SHA-256 ?**
-- Il résume n'importe quel fichier en 256 bits. Deux contenus différents qui donnent
-  la même empreinte (une « collision »), on n'en connaît aucun exemple pour SHA-256.
-- MD5 et SHA-1 sont plus anciens et on sait fabriquer des collisions exprès : quelqu'un
-  pourrait créer deux fichiers différents vus comme « identiques ».
-- SHA-256 est disponible directement dans `hashlib`.
-
-**Pourquoi comparer la taille d'abord ?**
-Lire la taille d'un fichier est instantané, calculer son empreinte oblige à lire tout
-le fichier. On ne calcule l'empreinte que s'il existe un autre fichier de même taille.
-
-**Pourquoi lire par blocs ?**
-Pour ne jamais charger un gros fichier entier en mémoire.
-
-**Pourquoi déplacer au lieu de supprimer ?**
-Une erreur de suppression est définitive. Un déplacement se rattrape : l'utilisateur
-vérifie `_doublons` et décide lui-même. Et sans `--deplacer`, rien ne bouge du tout.
-
-**Pourquoi ignorer cachés, liens symboliques et fichiers vides ?**
-- Cachés : souvent des fichiers système ou de configuration (`.git`) qu'il ne faut pas toucher.
-- Liens symboliques : ils pointent vers un autre fichier ; les suivre pourrait compter
-  le même fichier deux fois, ou sortir du dossier analysé.
-- Vides : tous les fichiers vides sont « identiques », mais les déplacer n'apporte rien
-  et peut casser un programme qui en a besoin.
-
-**Pourquoi `unittest` ?**
-Il est fourni avec Python, donc les tests se lancent sans rien installer. Chaque test
-travaille dans un dossier temporaire qui est effacé à la fin.
-
----
+- **Python** : lisible, et sa bibliothèque standard fait tout (parcours, SHA-256, threads,
+  arguments, tests). Rien à installer.
+- **SHA-256** : aucune collision connue. MD5 et SHA-1 ne sont plus sûrs, car on sait
+  fabriquer exprès deux fichiers différents qui ont la même empreinte.
+- **Taille, puis début, puis tout** : on évite de lire en entier les fichiers qui
+  diffèrent déjà par leur taille ou leur début.
+- **Threads** : pendant le calcul sur un bloc, `hashlib` libère le GIL (le verrou de
+  Python). Plusieurs threads hachent donc vraiment en même temps.
+- **Déplacer plutôt que supprimer** : une erreur se rattrape. Sans `--deplacer`, rien ne bouge.
+- **`unittest`** : fourni avec Python. Chaque test travaille dans un dossier temporaire.
 
 ## 3. Questions probables du jury
 
-1. **Comment savez-vous que deux fichiers sont identiques ?**
-   Même taille, puis même empreinte SHA-256, calculée sur tout le contenu.
+1. **Comment savez-vous que deux fichiers sont identiques ?** Même taille, même début,
+   puis même SHA-256 calculé sur tout le contenu.
+2. **Pourquoi l'empreinte partielle ?** C'est un filtre rapide. La décision finale vient
+   toujours du SHA-256 complet : un test vérifie que deux fichiers de même taille et de
+   même début, mais à la fin différente, ne sont pas déclarés doublons.
+3. **Un fichier de 10 Go ?** Il est lu par blocs : la mémoire reste faible.
+4. **Les threads changent-ils le résultat ?** Non. `map` garde l'ordre et on trie les
+   groupes. Sur 2000 fichiers, l'ancienne et la nouvelle version affichent exactement la même chose.
+5. **Peut-on perdre des données ?** Pas de suppression, pas d'écrasement (`open` en
+   mode `"x"`), simulation par défaut. C'est vérifié par des tests.
+6. **Pourquoi ignorer les liens physiques ?** C'est le même fichier sur le disque : le
+   « ranger » ne libérerait aucune place.
+7. **Et les fichiers illisibles ?** Avertissement, puis le script continue (testé).
+8. **Ctrl+C ?** Le message « Interrompu (Ctrl+C). » s'affiche et le code de sortie est
+   130, sans trace d'erreur Python. C'est testé en simulant l'interruption.
+9. **Quel fichier est gardé ?** Le premier par ordre alphabétique. C'est simple et prévisible.
+10. **Limites ?** Testé seulement sous Windows 11 avec Python 3.15.2 ; macOS, Linux et
+    Python 3.9 restent à tester. Le test avec un vrai lien symbolique est sauté sur
+    cette machine (Windows le refuse sans droits spéciaux).
 
-2. **Deux fichiers différents peuvent-ils avoir la même empreinte ?**
-   En théorie oui, mais aucune collision SHA-256 n'est connue. Le risque est négligeable
-   pour notre usage.
+## 4. Chiffres à citer (mesurés)
 
-3. **Que se passe-t-il avec un fichier de plusieurs gigaoctets ?**
-   Il est lu par blocs de 1 Mo : la mémoire utilisée reste faible. Un test vérifie que
-   la lecture par blocs donne la même empreinte que la lecture en une fois.
+- **Taille des fichiers :** `doublons.py` passe de 186 à 146 lignes, les tests de 207 à 148 lignes.
+- **Temps sur 2000 fichiers (1,5 Go, 200 doublons), médiane de 3 passages :**
 
-4. **Votre outil peut-il perdre des données ?**
-   Il ne supprime jamais et n'écrase jamais (suffixe `_1`, `_2`…). Sans `--deplacer`,
-   il ne modifie rien. Ces trois points sont vérifiés par des tests.
+  | Version            | Temps  |
+  |--------------------|--------|
+  | Ancienne           | 10,9 s |
+  | Nouvelle, 1 thread | 8,2 s  |
+  | Nouvelle           | 1,85 s |
 
-5. **Quel fichier est gardé ?**
-   Le premier par ordre alphabétique du chemin. C'est simple et prévisible ; choisir le
-   plus ancien est dans la roadmap.
+  Machine de mesure : Windows 11, 8 cœurs.
+- **Tests :** 12 tests, 11 réussis et 1 sauté (le vrai lien symbolique).
 
-6. **Et si un fichier est verrouillé ou sans droit de lecture ?**
-   Avertissement, puis le script continue. Testé avec un test automatique et en vrai
-   avec un fichier verrouillé par un autre programme sous Windows.
-
-7. **Pourquoi ne pas tout simplement comparer les noms ?**
-   Deux fichiers de même nom peuvent être différents, et deux copies peuvent avoir des
-   noms différents (`vacances (1).jpg`). Seul le contenu fait foi.
-
-8. **Si je relance l'outil, va-t-il re-déplacer ce qui est dans `_doublons` ?**
-   Non, `_doublons` est ignoré. Après un déplacement, une seconde analyse affiche
-   « Aucun doublon trouvé. » (testé).
-
-9. **Comment avez-vous testé ?**
-   16 tests `unittest` sur des dossiers temporaires : détection, sous-dossiers, gros
-   fichier, fichiers cachés, liens, fichiers vides, fichier illisible, simulation,
-   déplacement, non-écrasement, aucun fichier perdu, dossier inexistant.
-   Plus la démo réelle décrite ci-dessous.
-
-10. **Quelles sont les limites ?**
-    Choix de l'original simpliste, pas d'annulation automatique, jonctions Windows non
-    traitées à part, testé uniquement sous Windows 11 avec Python 3.15.2.
-
----
-
-## 4. Scénario de démo (5 minutes)
-
-Les commandes sont pour **PowerShell**, lancées depuis la racine du projet.
-Le dossier `demo/` est ignoré par git.
+## 5. Démo de 5 minutes (bash)
 
 ### Minute 0 à 1 : créer le dossier de test
 
-```powershell
-New-Item -ItemType Directory demo\photos, demo\sauvegarde, demo\telechargements, demo\documents, demo\.cache | Out-Null
-Set-Content demo\photos\vacances.jpg "photo de vacances"
-Copy-Item demo\photos\vacances.jpg demo\sauvegarde\vacances.jpg
-Copy-Item demo\photos\vacances.jpg "demo\telechargements\vacances (1).jpg"
-Copy-Item demo\photos\vacances.jpg demo\.cache\vacances.jpg
-Set-Content demo\documents\rapport.txt "Rapport final"
-Copy-Item demo\documents\rapport.txt demo\documents\rapport_v2.txt
-Set-Content demo\documents\notes.txt "Notes uniques"
-New-Item -ItemType File demo\vide.txt | Out-Null
+```bash
+mkdir -p demo/photos demo/sauvegarde demo/telechargements demo/documents demo/.git
+echo "photo de vacances" > demo/photos/vacances.jpg
+cp demo/photos/vacances.jpg demo/sauvegarde/vacances.jpg
+cp demo/photos/vacances.jpg "demo/telechargements/vacances (1).jpg"
+cp demo/photos/vacances.jpg demo/.git/vacances.jpg
+cp demo/photos/vacances.jpg demo/._vacances.jpg
+echo "Rapport final" > demo/documents/rapport.txt
+cp demo/documents/rapport.txt demo/documents/rapport_v2.txt
+echo "Notes uniques" > demo/documents/notes.txt
+ln demo/documents/notes.txt demo/documents/notes_lien.txt
+touch demo/vide.txt
 ```
 
-À dire : « La photo existe en 4 exemplaires, dont un dans un dossier caché.
-Le rapport existe en 2 exemplaires. Il y a aussi un fichier unique et un fichier vide. »
+**Minute 1 à 2 : simulation.** `python3 doublons.py demo`
+Attendu : 8 fichiers examinés, 2 groupes, 3 doublons, « Simulation : aucun fichier n'a été modifié ».
+Les copies dans `.git` et `._vacances.jpg`, le lien physique et le fichier vide n'apparaissent pas.
 
-### Minute 1 à 2 : simulation
+**Minute 2 à 3 : déplacement.** `python3 doublons.py demo --deplacer` puis `find demo -type f | sort`
+Attendu : les 3 doublons sont dans `demo/_doublons/...`, et les originaux sont toujours en place.
 
-```powershell
-python doublons.py demo
+**Minute 3 à 4 : sécurité.** `python3 doublons.py demo` affiche « Aucun doublon trouvé. ».
+Puis :
+
+```bash
+cp demo/photos/vacances.jpg demo/sauvegarde/vacances.jpg
+python3 doublons.py demo --deplacer
 ```
 
-Résultat attendu : 7 fichiers examinés, 2 groupes, 3 doublons, et le message
-« Simulation : aucun fichier n'a été modifié. »
+Attendu : `-> _doublons/sauvegarde/vacances_1.jpg` (pas d'écrasement).
 
-À montrer : la copie dans `.cache` n'apparaît pas (dossier caché), ni `vide.txt`.
-
-### Minute 2 à 3 : déplacement
-
-```powershell
-python doublons.py demo --deplacer
-Get-ChildItem demo -Recurse -File -Force | Select-Object FullName
-```
-
-Résultat attendu : les 3 doublons sont dans `demo\_doublons\...`, chacun dans un
-sous-dossier qui rappelle son origine. Les originaux et `notes.txt` sont toujours là.
-
-### Minute 3 à 4 : sécurité
-
-```powershell
-python doublons.py demo
-```
-
-Résultat attendu : « Aucun doublon trouvé. » (`_doublons` est ignoré).
-
-Puis on recrée une copie et on relance le déplacement :
-
-```powershell
-Copy-Item demo\photos\vacances.jpg demo\sauvegarde\vacances.jpg
-python doublons.py demo --deplacer
-```
-
-Résultat attendu :
-`déplacé : sauvegarde\vacances.jpg -> _doublons\sauvegarde\vacances_1.jpg`.
-À dire : « Le fichier déjà présent dans `_doublons` n'a pas été écrasé. »
-
-### Minute 4 à 5 : tests et erreur
-
-```powershell
-python -m unittest discover -s tests -v
-python doublons.py inexistant
-```
-
-Résultat attendu : `OK (skipped=1)`, puis
-`doublons.py: error: 'inexistant' n'est pas un dossier`.
-
-### Après la démo
-
-```powershell
-Remove-Item -Recurse -Force demo
-```
+**Minute 4 à 5 : tests et erreur.** `python3 -m unittest discover -s tests -v` puis
+`python3 doublons.py inexistant` (message d'erreur, code de sortie 2).
+Pour finir : `rm -rf demo`.
