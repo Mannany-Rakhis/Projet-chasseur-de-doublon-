@@ -62,21 +62,47 @@ def regrouper(chemins, cle):
     return [groupe for valeur, groupe in groupes.items() if valeur is not None and len(groupe) > 1]
 
 
+def fichiers_utiles(fichiers):
+    """Retire les fichiers vides et les liens physiques déjà vus ; renvoie {chemin: taille}."""
+    tailles, deja_vus = {}, set()
+    for chemin, infos in fichiers:
+        lien_deja_vu = infos.st_nlink > 1 and (infos.st_dev, infos.st_ino) in deja_vus
+        if infos.st_size > 0 and not lien_deja_vu:  # vide, ou même fichier disque : rien à libérer
+            tailles[chemin] = infos.st_size
+            deja_vus.add((infos.st_dev, infos.st_ino))
+    return tailles
+
+
+def groupes_par_taille(tailles):
+    """Regroupe les chemins de même taille ; garde les groupes d'au moins 2."""
+    return regrouper(tailles, tailles.get)
+
+
+def garder_meme_empreinte(groupes, limite, pool):
+    """Re-découpe chaque groupe selon l'empreinte (partielle si limite, sinon complète).
+
+    Tous les fichiers sont envoyés au pool d'un coup pour que les threads restent occupés.
+    Un fichier illisible a l'empreinte None : regrouper() le retire de son groupe.
+    """
+    chemins = []
+    for groupe in groupes:
+        chemins.extend(groupe)
+    empreintes = dict(zip(chemins, pool.map(hacher, chemins, [limite] * len(chemins))))
+    nouveaux_groupes = []
+    for groupe in groupes:
+        nouveaux_groupes.extend(regrouper(groupe, empreintes.get))
+    return nouveaux_groupes
+
+
 def trouver_doublons(dossier):
     """Renvoie (fichiers examinés, [(taille, [chemins triés])]) ; le 1er chemin d'un groupe est gardé."""
-    fichiers, taille, inodes = lister_fichiers(dossier), {}, set()
-    for chemin, infos in fichiers:
-        lien_deja_vu = infos.st_nlink > 1 and (infos.st_dev, infos.st_ino) in inodes
-        if infos.st_size > 0 and not lien_deja_vu:  # vide, ou même fichier disque : rien à libérer
-            taille[chemin] = infos.st_size
-            inodes.add((infos.st_dev, infos.st_ino))
-    groupes = regrouper(taille, taille.get)  # (a) même taille
+    fichiers = lister_fichiers(dossier)
+    tailles = fichiers_utiles(fichiers)  # sans fichiers vides ni liens physiques
+    groupes = groupes_par_taille(tailles)  # étape 1 : même taille
     with ThreadPoolExecutor() as pool:  # hashlib libère le GIL : les threads hachent en parallèle
-        for limite in (TAILLE_PARTIELLE, None):  # (b) même début, puis (c) même contenu
-            chemins = [chemin for groupe in groupes for chemin in groupe]
-            empreintes = dict(zip(chemins, pool.map(hacher, chemins, [limite] * len(chemins))))
-            groupes = [sous for groupe in groupes for sous in regrouper(groupe, empreintes.get)]
-    return len(fichiers), sorted(((taille[g[0]], g) for g in groupes), key=lambda t: t[1][0])
+        groupes = garder_meme_empreinte(groupes, TAILLE_PARTIELLE, pool)  # étape 2 : mêmes 64 premiers Ko
+        groupes = garder_meme_empreinte(groupes, None, pool)  # étape 3 : même SHA-256 complet
+    return len(fichiers), sorted(((tailles[g[0]], g) for g in groupes), key=lambda t: t[1][0])
 
 
 def deplacer(dossier, chemin):

@@ -11,19 +11,41 @@ Tout tient dans `doublons.py`, avec uniquement la bibliothèque standard de Pyth
 | `lister_fichiers` | Parcourt les dossiers avec `os.scandir` et une pile de dossiers à visiter. Saute les noms en `.` (`.DS_Store`, `._*`, `.git`, `.Trash`), `_doublons` et les liens symboliques. Renvoie les fichiers triés avec leurs infos (`stat`). |
 | `hacher` | SHA-256 des 64 premiers Ko, ou du fichier entier. Utilise `hashlib.file_digest` (Python 3.11+), sinon une boucle `readinto` qui remplit toujours le même tampon de 1 Mo. Renvoie `None` si le fichier est illisible. |
 | `regrouper` | Range des chemins dans un dictionnaire selon une clé (taille ou empreinte) et ne garde que les groupes d'au moins 2. |
-| `trouver_doublons` | Le cœur du programme : écarte fichiers vides et liens physiques, puis applique les 3 étapes (voir ci-dessous). Ne fait **aucun affichage**. |
+| `fichiers_utiles` | Retire les fichiers vides et les liens physiques déjà vus. Renvoie `{chemin: taille}`. |
+| `groupes_par_taille` | Étape 1 : regroupe les chemins de même taille. |
+| `garder_meme_empreinte` | Étapes 2 et 3 : re-découpe chaque groupe selon l'empreinte (partielle ou complète), calculée en parallèle. |
+| `trouver_doublons` | Le résumé du programme : enchaîne les étapes et trie le résultat. Ne fait **aucun affichage**. |
 | `deplacer` | Réserve un nom libre dans `_doublons` avec `open(cible, "x")`, puis déplace le fichier avec `shutil.move`. |
 | `main` | Lit les arguments, appelle `trouver_doublons`, affiche, déplace si `--deplacer`, gère Ctrl+C. |
 
 ### Les 3 étapes de `trouver_doublons`
 
-1. **Taille** : `regrouper(taille, taille.get)`. Lire une taille ne coûte rien.
-2. **Début** : SHA-256 des 64 premiers Ko, seulement dans les groupes de même taille.
-3. **Contenu complet** : SHA-256 de tout le fichier, seulement pour ceux qui ont le même début.
+```python
+fichiers = lister_fichiers(dossier)
+tailles = fichiers_utiles(fichiers)  # sans fichiers vides ni liens physiques
+groupes = groupes_par_taille(tailles)  # étape 1 : même taille
+with ThreadPoolExecutor() as pool:
+    groupes = garder_meme_empreinte(groupes, TAILLE_PARTIELLE, pool)  # étape 2 : mêmes 64 premiers Ko
+    groupes = garder_meme_empreinte(groupes, None, pool)  # étape 3 : même SHA-256 complet
+```
 
-Les étapes 2 et 3 sont la même boucle `for limite in (TAILLE_PARTIELLE, None)`.
-`pool.map` répartit le hachage entre plusieurs threads et rend les résultats **dans
-l'ordre** : l'affichage est donc toujours le même.
+0. **Tri préalable** (`fichiers_utiles`) : un fichier vide ne libère aucune place ; un lien
+   physique est le même fichier sur le disque, ce n'est pas une copie.
+1. **Taille** (`groupes_par_taille`) : lire une taille ne coûte rien, et deux fichiers de
+   tailles différentes ne peuvent pas être identiques.
+2. **Début** (`garder_meme_empreinte` avec 64 Ko) : on lit seulement les 64 premiers Ko.
+   Les fichiers qui diffèrent dès le début sont écartés sans être lus en entier.
+3. **Contenu complet** (`garder_meme_empreinte` avec `None`) : SHA-256 de tout le fichier.
+   C'est cette étape qui décide.
+
+À chaque étape, un groupe peut se couper en plusieurs groupes plus petits ou disparaître.
+Un fichier illisible (empreinte `None`) sort de son groupe.
+
+Dans `garder_meme_empreinte`, tous les fichiers de tous les groupes sont envoyés **en une
+seule fois** à `pool.map`. Groupe par groupe, les threads attendraient souvent, car un
+groupe ne compte souvent que 2 ou 3 fichiers. `pool.map` rend les résultats **dans
+l'ordre**, et le résultat final est trié : l'affichage est toujours le même.
+Le pool de threads est créé une seule fois, dans `trouver_doublons`, et sert aux deux étapes.
 
 ### Deux détails qui protègent les fichiers
 
@@ -72,7 +94,7 @@ l'ordre** : l'affichage est donc toujours le même.
 
 ## 4. Chiffres à citer (mesurés)
 
-- **Taille des fichiers :** `doublons.py` passe de 186 à 146 lignes, les tests de 207 à 148 lignes.
+- **Taille des fichiers :** `doublons.py` passe de 186 à 172 lignes (découpé en une fonction par étape), les tests de 207 à 148 lignes.
 - **Temps sur 2000 fichiers (1,5 Go, 200 doublons), médiane de 3 passages :**
 
   | Version            | Temps  |
