@@ -17,11 +17,13 @@ GROS = doublons.TAILLE_PARTIELLE + 1000  # plus grand que l'empreinte partielle
 
 class TestDoublons(unittest.TestCase):
     def setUp(self):
+        # Chaque test utilise un dossier temporaire isolé pour éviter les effets croisés.
         temporaire = tempfile.TemporaryDirectory()
         self.addCleanup(temporaire.cleanup)
         self.dossier = Path(temporaire.name).resolve()
 
     def ecrire(self, relatif, contenu):
+        # Crée aussi les sous-dossiers nécessaires avant d'écrire le fichier.
         chemin = self.dossier / relatif
         chemin.parent.mkdir(parents=True, exist_ok=True)
         chemin.write_bytes(contenu)
@@ -29,6 +31,7 @@ class TestDoublons(unittest.TestCase):
 
     def lancer(self, *options):
         """Lance main() ; renvoie (code de retour, sortie, erreurs)."""
+        # Capture les flux pour vérifier précisément les sorties sans les afficher.
         sortie, erreurs = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(sortie), contextlib.redirect_stderr(erreurs):
             code = doublons.main([str(self.dossier), *options])
@@ -46,11 +49,13 @@ class TestDoublons(unittest.TestCase):
                 for p in self.dossier.rglob("*") if p.is_file()}
 
     def test_sha256_par_blocs_avec_et_sans_file_digest(self):
+        # Le contenu dépasse largement la taille d'un bloc pour exercer la lecture progressive.
         donnees = os.urandom(3 * doublons.TAILLE_BLOC + 123)
         chemin = self.ecrire("gros.bin", donnees)
         attendu = hashlib.sha256(donnees).hexdigest()
         self.assertEqual(doublons.hacher(chemin), attendu)
         if hasattr(hashlib, "file_digest"):  # on teste aussi la boucle readinto (Python < 3.11)
+            # Simule une ancienne version de Python sans hashlib.file_digest().
             with mock.patch.object(doublons, "hashlib", mock.Mock(wraps=hashlib, spec=["sha256"])):
                 self.assertEqual(doublons.hacher(chemin), attendu)
 
@@ -62,6 +67,7 @@ class TestDoublons(unittest.TestCase):
         self.assertEqual(self.groupes(), [["a.txt", "sous/b.txt", "sous/profond/c.txt"]])
 
     def test_meme_taille_meme_debut_fin_differente(self):
+        # Les deux premiers fichiers ont un même préfixe long ; seul le dernier octet diffère.
         debut = os.urandom(GROS - 1)
         self.ecrire("a.bin", debut + b"A")
         self.ecrire("b.bin", debut + b"A")
@@ -69,6 +75,7 @@ class TestDoublons(unittest.TestCase):
         self.assertEqual(self.groupes(), [["a.bin", "b.bin"]])
 
     def test_fichiers_ignores(self):
+        # Tous ces chemins doivent rester hors de l'analyse.
         for relatif in [".DS_Store", "._a.txt", ".git/a.txt", ".Trash/a.txt", "_doublons/a.txt"]:
             self.ecrire(relatif, b"meme contenu")
         self.ecrire("a.txt", b"meme contenu")
@@ -86,6 +93,7 @@ class TestDoublons(unittest.TestCase):
     def test_lien_symbolique_ignore(self):
         original = self.ecrire("a.txt", b"contenu")
         try:
+            # Crée aussi une boucle de dossier pour vérifier qu'elle n'est pas suivie.
             os.symlink(original, self.dossier / "lien.txt")
             os.symlink(self.dossier, self.dossier / "boucle", target_is_directory=True)
         except OSError:
@@ -93,6 +101,7 @@ class TestDoublons(unittest.TestCase):
         self.assertEqual(self.groupes(), [])
 
     def test_noms_avec_accents(self):
+        # Vérifie l'encodage des chemins et leur conservation dans les sous-dossiers.
         self.ecrire("été/photo é.txt", b"pareil")
         self.ecrire("noël.txt", b"pareil")
         _, sortie, _ = self.lancer("--deplacer")
@@ -100,10 +109,12 @@ class TestDoublons(unittest.TestCase):
         self.assertEqual(self.contenu(), {"noël.txt": b"pareil", "_doublons/été/photo é.txt": b"pareil"})
 
     def test_fichier_illisible_avertit_sans_arreter(self):
+        # Simule une erreur de lecture sur un seul fichier, sans bloquer les autres.
         for nom in ["a.txt", "b.txt", "illisible.txt"]:
             self.ecrire(nom, b"x")
 
         def faux_open(chemin, *args):
+            # Déclenche seulement sur le fichier prévu comme illisible.
             if chemin.endswith("illisible.txt"):
                 raise PermissionError(13, "Permission refusée")
             return open(chemin, *args)
@@ -117,6 +128,7 @@ class TestDoublons(unittest.TestCase):
     def test_simulation_ne_modifie_rien(self):
         self.ecrire("a.txt", b"pareil")
         self.ecrire("sous/b.txt", b"pareil")
+        # Prend une photographie avant l'appel pour comparer ensuite tous les contenus.
         avant = self.contenu()
         self.assertEqual(self.lancer()[0], 0)
         self.assertEqual(self.contenu(), avant)
@@ -128,6 +140,7 @@ class TestDoublons(unittest.TestCase):
         self.lancer("--deplacer")
         self.assertEqual(self.contenu(), {"a.txt": b"pareil", "_doublons/b.txt": b"ancien, a garder",
                                           "_doublons/b_1.txt": b"pareil"})
+        # Un second passage ne doit plus trouver de doublon après le déplacement.
         self.assertIn("Aucun doublon trouvé.", self.lancer("--deplacer")[1])  # 2e passage
 
     def test_ctrl_c_propre(self):

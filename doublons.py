@@ -1,4 +1,8 @@
-"""Chasseur de doublons : python3 doublons.py <dossier> [--deplacer] (voir README.md)."""
+"""Chasseur de doublons.
+
+Commande : python3 doublons.py <dossier> [--deplacer].
+Voir README.md pour les exemples d'utilisation et les détails du fonctionnement.
+"""
 import argparse
 import hashlib
 import os
@@ -18,11 +22,12 @@ def avertir(message):
 def lister_fichiers(dossier):
     """Renvoie [(chemin, stat)] des fichiers normaux, triés, sans suivre les liens symboliques."""
     fichiers, a_visiter = [], [dossier]
+    # Parcours en profondeur non récursif : évite une saturation de la pile Python.
     while a_visiter:
         try:
             with os.scandir(a_visiter.pop()) as entrees:
                 for entree in entrees:
-                    # Le point couvre .DS_Store, ._*, .git, .Trash et tous les fichiers cachés.
+                    # Ignore les éléments cachés, le dossier de destination et les liens symboliques.
                     if entree.name.startswith(".") or entree.name == DOSSIER_DOUBLONS or entree.is_symlink():
                         continue
                     if entree.is_dir(follow_symlinks=False):
@@ -66,6 +71,8 @@ def fichiers_utiles(fichiers):
     """Retire les fichiers vides et les liens physiques déjà vus ; renvoie {chemin: taille}."""
     tailles, deja_vus = {}, set()
     for chemin, infos in fichiers:
+        # Les liens physiques représentent plusieurs chemins vers le même contenu disque.
+        # Ne conserver qu'une occurrence évite de déplacer ou afficher inutilement ces doublons.
         lien_deja_vu = infos.st_nlink > 1 and (infos.st_dev, infos.st_ino) in deja_vus
         if infos.st_size > 0 and not lien_deja_vu:  # vide, ou même fichier disque : rien à libérer
             tailles[chemin] = infos.st_size
@@ -100,6 +107,8 @@ def trouver_doublons(dossier):
     tailles = fichiers_utiles(fichiers)  # sans fichiers vides ni liens physiques
     groupes = groupes_par_taille(tailles)  # étape 1 : même taille
     with ThreadPoolExecutor() as pool:  # hashlib libère le GIL : les threads hachent en parallèle
+        # Les empreintes partielles éliminent rapidement les fichiers de tailles identiques
+        # mais dont le début diffère, avant le coût du hachage complet.
         groupes = garder_meme_empreinte(groupes, TAILLE_PARTIELLE, pool)  # étape 2 : mêmes 64 premiers Ko
         groupes = garder_meme_empreinte(groupes, None, pool)  # étape 3 : même SHA-256 complet
     return len(fichiers), sorted(((tailles[g[0]], g) for g in groupes), key=lambda t: t[1][0])
